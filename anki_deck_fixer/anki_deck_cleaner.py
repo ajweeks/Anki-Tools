@@ -11,7 +11,7 @@ This script cleans up an Anki deck according to specific formatting rules:
 
 Prerequisites:
 1. Install AnkiConnect add-on in Anki (code: 2055492159)
-2. Install required packages: pip install requests
+2. Install required packages: pip install -r requirements.txt
 3. Have Anki running with AnkiConnect enabled
 """
 

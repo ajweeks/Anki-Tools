@@ -7,7 +7,7 @@ It uses AnkiConnect to interact with Anki and Claude API for intelligent card pr
 
 Prerequisites:
 1. Install AnkiConnect add-on in Anki (code: 2055492159)
-2. Install required packages: pip install requests anthropic
+2. Install required packages: pip install -r requirements.txt
 3. Set your Claude API key as environment variable: ANTHROPIC_API_KEY
 4. Have Anki running with AnkiConnect enabled
 
