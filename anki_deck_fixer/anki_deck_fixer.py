@@ -42,6 +42,35 @@ MODEL_EFFORT = "medium"
 # Headroom for a full batch of long definitions plus the model's thinking tokens
 MAX_RESPONSE_TOKENS = 32000
 
+
+class LLMError(Exception):
+    """A Claude API call failed (auth, rate limit, overload, network, ...)"""
+
+
+def describe_llm_error(e: Exception) -> str:
+    """Turn an Anthropic SDK exception into a short, readable message"""
+    if isinstance(e, anthropic.APIStatusError):
+        error_type = ""
+        detail = getattr(e, "message", "") or str(e)
+        body = getattr(e, "body", None)
+        if isinstance(body, dict) and isinstance(body.get("error"), dict):
+            error_type = body["error"].get("type", "")
+            detail = body["error"].get("message", detail)
+        hints = {
+            401: " (check ANTHROPIC_API_KEY)",
+            403: " (API key lacks permission)",
+            429: " (rate limited, wait and retry)",
+            529: " (Claude API is overloaded, retry shortly)",
+        }
+        label = f"{e.status_code} {error_type}".strip()
+        return f"Claude API error {label}: {detail}{hints.get(e.status_code, '')}"
+    if isinstance(e, anthropic.APITimeoutError):
+        return "Claude API request timed out"
+    if isinstance(e, anthropic.APIConnectionError):
+        return f"Could not connect to Claude API: {e}"
+    return f"Claude API error: {type(e).__name__}: {e}"
+
+
 class AnkiConnector:
     """Handles communication with Anki through AnkiConnect"""
 
@@ -491,6 +520,8 @@ class WebServer(BaseHTTPRequestHandler):
                 # Restore original backup setting
                 self.fixer.should_create_backup = original_backup_setting
 
+        except LLMError as e:
+            self.send_json_error(502, str(e))
         except Exception as e:
             print(f"Error in handle_process_request: {e}")
             traceback.print_exc()
@@ -555,6 +586,8 @@ class WebServer(BaseHTTPRequestHandler):
 
             self.send_json_response(result)
 
+        except LLMError as e:
+            self.send_json_error(502, str(e))
         except Exception as e:
             print(f"Error in handle_retry_request: {e}")
             traceback.print_exc()
@@ -921,6 +954,16 @@ class WebServer(BaseHTTPRequestHandler):
             document.getElementById('batchSize').disabled = hasWords;
         }
 
+        // Prefer the server's {"error": "..."} message over the raw response body
+        async function responseErrorMessage(response) {
+            const text = await response.text();
+            try {
+                const data = JSON.parse(text);
+                if (data && data.error) return data.error;
+            } catch (e) {}
+            return `HTTP ${response.status}: ${text}`;
+        }
+
         async function checkServerStatus() {
             try {
                 const response = await fetch('/api/status');
@@ -956,7 +999,7 @@ class WebServer(BaseHTTPRequestHandler):
             try {
                 const response = await fetch('/api/offline_updates');
                 if (!response.ok) {
-                    throw new Error(`HTTP ${response.status}: ${await response.text()}`);
+                    throw new Error(await responseErrorMessage(response));
                 }
                 const data = await response.json();
                 loadCardData(data);
@@ -1048,7 +1091,7 @@ class WebServer(BaseHTTPRequestHandler):
                 clearTimeout(timeoutId);
 
                 if (!response.ok) {
-                    throw new Error(`HTTP ${response.status}: ${await response.text()}`);
+                    throw new Error(await responseErrorMessage(response));
                 }
 
                 const responseText = await response.text();
@@ -1110,7 +1153,7 @@ class WebServer(BaseHTTPRequestHandler):
                 });
 
                 if (!response.ok) {
-                    throw new Error(`HTTP ${response.status}: ${await response.text()}`);
+                    throw new Error(await responseErrorMessage(response));
                 }
 
                 const result = await response.json();
@@ -1885,7 +1928,7 @@ class WebServer(BaseHTTPRequestHandler):
                 });
 
                 if (!response.ok) {
-                    throw new Error(`HTTP ${response.status}: ${await response.text()}`);
+                    throw new Error(await responseErrorMessage(response));
                 }
 
                 const result = await response.json();
@@ -2150,6 +2193,10 @@ class SwedishCardProcessor:
                 self._build_token_usage(request_input_tokens, request_output_tokens),
             )
 
+        except anthropic.APIError as e:
+            message = describe_llm_error(e)
+            print(f"Error calling Claude: {message}")
+            raise LLMError(message) from e
         except Exception as e:
             print(f"Error processing batch with Claude: {e}")
             traceback.print_exc()
