@@ -801,12 +801,16 @@ class WebServer(BaseHTTPRequestHandler):
         .diff-removed { background-color: var(--removed-bg); color: var(--removed-fg); text-decoration: line-through; padding: 2px 4px; border-radius: 2px; }
         .diff-unchanged { color: var(--text-muted); }
         @media (max-width: 768px) { .diff-split { grid-template-columns: 1fr; } .diff-header { text-align: center; } }
-        .field-preview { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 15px; margin-top: 10px; }
+        .field-preview { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 10px; margin-top: 10px; }
         .field-preview h4 { color: var(--text-muted); font-size: 0.9rem; margin-bottom: 10px; }
-        .preview-content { font-size: 14px; line-height: 1.5; color: #F2FFFF; background-color: var(--preview-bg); padding: 10px; border-radius: 4px; }
-        .preview-content[contenteditable="true"] { cursor: text; min-height: 60px; }
+        .preview-content { font-size: 14px; line-height: 1.5; color: #F2FFFF; background-color: var(--preview-bg); padding: 8px 10px; border-radius: 4px; }
+        /* Fit the content; keep one line of height so an empty field is still clickable */
+        .preview-content[contenteditable="true"] { cursor: text; min-height: calc(1.5em + 16px); }
         .preview-content[contenteditable="true"]:focus { outline: none; box-shadow: 0 0 0 3px var(--accent-ring); }
-        .preview-hint { color: var(--text-muted); font-weight: normal; font-size: 0.8rem; }
+        .front-diff { margin-top: 5px; }
+        .raw-source { margin-top: 8px; }
+        .raw-source > summary { cursor: pointer; color: var(--text-muted); font-size: 0.8rem; padding: 4px 2px; user-select: none; }
+        .raw-source[open] > summary { margin-bottom: 6px; }
         .preview-header { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
         .preview-header h4 { margin-bottom: 0; }
         .preview-tools { margin-left: auto; display: flex; gap: 6px; }
@@ -1453,19 +1457,21 @@ class WebServer(BaseHTTPRequestHandler):
                 // Check if there are actual changes
                 const hasChanges = oldValue !== newValue;
                 
-                // Front field is always shown as an editable textarea
+                // Front field is always shown as an editable preview
                 if (fieldName === 'Front') {
                     const displayValue = hasChanges ? newValue : oldValue;
                     const changeLabel = hasChanges ? '' : ' <span style="color: var(--text-muted); font-weight: normal;">(no changes)</span>';
+                    const tabId = `field-${cardIndex}-${fieldName}`;
+                    // Diff against the original; kept in the DOM so it can appear once edits diverge
+                    const showDiff = hasFrontDiff(oldValue, displayValue);
                     fieldsHtml += `
                         <div class="field-group">
                             <label class="field-label">${fieldName}${changeLabel}</label>
-                            <div class="field-section" style="border: 1px solid var(--border); border-radius: 8px;">
-                                <textarea class="field-input-front" rows="${textareaRows(displayValue)}"
-                                         onchange="updateField(${cardIndex}, '${fieldName}', this.value)"
-                                         oninput="updateFieldAndRefresh(${cardIndex}, '${fieldName}', this.value, 'no-changes-${cardIndex}-${fieldName}')"
-                                         placeholder="Enter ${fieldName} content...">${escapeHtml(displayValue) || ''}</textarea>
+                            <div id="${tabId}-diff" class="front-diff" style="${showDiff ? '' : 'display: none;'}">
+                                <div class="field-content diff-container">${showDiff ? generateDiff(oldValue, displayValue) : ''}</div>
                             </div>
+                            ${renderEditablePreview(cardIndex, fieldName, tabId, displayValue)}
+                            ${renderRawSource(cardIndex, fieldName, tabId, displayValue, 'field-input-front')}
                         </div>
                     `;
                 } else if (!oldValue.trim() && newValue) {
@@ -1475,12 +1481,8 @@ class WebServer(BaseHTTPRequestHandler):
                     fieldsHtml += `
                         <div class="field-group">
                             <label class="field-label">${fieldName}</label>
-                            <textarea class="${inputClass}" id="${tabId}-source" rows="${textareaRows(newValue)}"
-                                     onchange="updateField(${cardIndex}, '${fieldName}', this.value)"
-                                     oninput="updateFieldAndRefresh(${cardIndex}, '${fieldName}', this.value, '${tabId}')"
-                                     onkeydown="handleTextareaKeydown(event, ${cardIndex}, '${fieldName}', '${tabId}')"
-                                     placeholder="Enter ${fieldName} content...">${escapeHtml(newValue)}</textarea>
                             ${renderEditablePreview(cardIndex, fieldName, tabId, newValue)}
+                            ${renderRawSource(cardIndex, fieldName, tabId, newValue, inputClass)}
                         </div>
                     `;
                 } else if (!hasChanges) {
@@ -1518,12 +1520,8 @@ class WebServer(BaseHTTPRequestHandler):
                                     ${renderEditablePreview(cardIndex, fieldName, tabId, newValue, `${tabId}-diff-rendered`)}
                                 </div>
                                 <div id="${tabId}-updated" class="tab-content">
-                                    <textarea class="${inputClass}" id="${tabId}-source" rows="${textareaRows(newValue)}"
-                                             onchange="updateField(${cardIndex}, '${fieldName}', this.value)"
-                                             oninput="updateFieldAndRefresh(${cardIndex}, '${fieldName}', this.value, '${tabId}')"
-                                             onkeydown="handleTextareaKeydown(event, ${cardIndex}, '${fieldName}', '${tabId}')"
-                                             placeholder="Enter ${fieldName} content...">${escapeHtml(newValue)}</textarea>
                                     ${renderEditablePreview(cardIndex, fieldName, tabId, newValue)}
+                                    ${renderRawSource(cardIndex, fieldName, tabId, newValue, inputClass)}
                                 </div>
                             </div>
                         </div>
@@ -1631,6 +1629,9 @@ class WebServer(BaseHTTPRequestHandler):
             if (diffContainer) {
                 diffContainer.innerHTML = generateDiff(oldValue, newValue);
             }
+            if (diffTab && diffTab.classList.contains('front-diff')) {
+                diffTab.style.display = hasFrontDiff(oldValue, newValue) ? '' : 'none';
+            }
             
             // Update previews, except the one being typed into so its caret doesn't jump
             const previews = [
@@ -1650,11 +1651,30 @@ class WebServer(BaseHTTPRequestHandler):
             return Math.min(Math.max(lines, 1), 15);
         }
 
+        // Front only shows a diff when there was an original to compare with
+        function hasFrontDiff(oldValue, newValue) {
+            return Boolean(oldValue && oldValue.trim()) && oldValue !== newValue;
+        }
+
+        // Raw field source, collapsed by default so the editable preview is the main editor
+        function renderRawSource(cardIndex, fieldName, tabId, value, inputClass) {
+            return `
+                <details class="raw-source">
+                    <summary>Raw HTML</summary>
+                    <textarea class="${inputClass}" id="${tabId}-source" rows="${textareaRows(value)}"
+                             onchange="updateField(${cardIndex}, '${fieldName}', this.value)"
+                             oninput="updateFieldAndRefresh(${cardIndex}, '${fieldName}', this.value, '${tabId}')"
+                             onkeydown="handleTextareaKeydown(event, ${cardIndex}, '${fieldName}', '${tabId}')"
+                             placeholder="Enter ${fieldName} content...">${escapeHtml(value)}</textarea>
+                </details>
+            `;
+        }
+
         function renderEditablePreview(cardIndex, fieldName, tabId, value, previewId = `${tabId}-rendered`) {
             return `
                 <div class="field-preview">
                     <div class="preview-header">
-                        <h4>Preview <span class="preview-hint">(editable - Ctrl+I / Ctrl+B for formatting)</span></h4>
+                        <h4>Preview</h4>
                         <div class="preview-tools">
                             <button class="btn-color" title="Colour selected text grey"
                                     onmousedown="event.preventDefault()"
