@@ -74,6 +74,15 @@ def _tokens_from_text(text: str, max_tokens: int = 3) -> list[str]:
     return [t for t in unique if t in chosen]
 
 
+def _deck_name_for_card(card) -> str:
+    """Name of the card's home deck (odid is set while it sits in a filtered deck)"""
+    try:
+        did = getattr(card, "odid", 0) or card.did
+        return mw.col.decks.name(did)
+    except Exception:
+        return "Default"
+
+
 def _front_text_from_template(card) -> Optional[str]:
     """Try to extract a field used on the front template.
     Falls back to first field if detection fails.
@@ -107,7 +116,7 @@ def _get_current_card_and_front_text() -> tuple[Optional[object], Optional[str],
 
     card = reviewer.card
 
-    deck_name = "Default"
+    deck_name = _deck_name_for_card(card)
 
     # Prefer rendered question text if available
     front_text = None
@@ -209,8 +218,9 @@ def _get_editor_deck_and_front_text(editor) -> tuple[Optional[str], Optional[str
         cids = mw.col.find_cards(f"nid:{note.id}")
         if not cids:
             return None, None
-        card = mw.col.getCard(cids[0])
-        deck_name = "Default"
+        get_card = getattr(mw.col, "get_card", None) or mw.col.getCard
+        card = get_card(cids[0])
+        deck_name = _deck_name_for_card(card)
         front_text = _front_text_from_template(card)
         if not front_text and hasattr(card, "question"):
             front_text = _strip_html(getattr(card, "question"))

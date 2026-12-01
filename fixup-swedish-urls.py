@@ -12,10 +12,14 @@ for line in lines:
         word = unquote(encoded_word, encoding="utf-8")
         words.append(word)
     else:
-        print(f"Warning: Skipping non-Wiktionary URL: {line}")
+        # Already-converted output ("a, b, c") or plain words: keep them
+        words.extend(w.strip() for w in line.split(",") if w.strip())
+
+if not words:
+    print("No words found; leaving words.txt unchanged")
+    raise SystemExit(1)
 
 with open("words.txt", "w", encoding="utf-8") as f:
-    for i, word in enumerate(words):
-        f.write(f"{word}{", " if i < len(words) - 1 else ""}")
+    f.write(", ".join(words))
 
 print(f"Fixed up {len(words)} words")

@@ -802,10 +802,28 @@ class WebServer(BaseHTTPRequestHandler):
 
     cleaner = None
 
+    def _is_trusted_request(self) -> bool:
+        """Only serve this page's own origin. The API edits Anki notes and spends
+        Claude credits, so cross-site requests (and DNS rebinding) are refused."""
+        port = self.server.server_address[1]
+        allowed_hosts = {f"localhost:{port}", f"127.0.0.1:{port}"}
+        if self.headers.get("Host", "") not in allowed_hosts:
+            return False
+        origin = self.headers.get("Origin")
+        if origin is not None and origin.split("://", 1)[-1] not in allowed_hosts:
+            return False
+        if self.command == "POST" and not self.headers.get("Content-Type", "").startswith("application/json"):
+            return False
+        return True
+
     def do_GET(self):
         """Handle GET requests"""
         parsed_url = urlparse(self.path)
         path = parsed_url.path
+
+        if not self._is_trusted_request():
+            self.send_error(403)
+            return
 
         try:
             if path == "/" or path == "/index.html":
@@ -836,6 +854,10 @@ class WebServer(BaseHTTPRequestHandler):
         """Handle POST requests"""
         parsed_url = urlparse(self.path)
         path = parsed_url.path
+
+        if not self._is_trusted_request():
+            self.send_error(403)
+            return
 
         try:
             content_length = int(self.headers.get("Content-Length", 0))
@@ -946,9 +968,6 @@ class WebServer(BaseHTTPRequestHandler):
         try:
             self.send_response(status_code)
             self.send_header("Content-type", "application/json; charset=utf-8")
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
             self.send_header("Content-Length", str(len(response_bytes)))
             self.end_headers()
             self.wfile.write(response_bytes)
@@ -962,9 +981,6 @@ class WebServer(BaseHTTPRequestHandler):
 
             self.send_response(200)
             self.send_header("Content-type", "application/json; charset=utf-8")
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
             response_bytes = response_data.encode("utf-8")
             self.send_header("Content-Length", str(len(response_bytes)))
             self.end_headers()
@@ -988,12 +1004,8 @@ class WebServer(BaseHTTPRequestHandler):
                 return
 
     def do_OPTIONS(self):
-        """Handle CORS preflight requests"""
-        self.send_response(200)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.end_headers()
+        """Cross-origin access is not offered; preflights fail"""
+        self.send_error(405)
 
     def log_message(self, format, *args):
         """Override to reduce log noise"""
@@ -1874,8 +1886,14 @@ class AnkiDeckCleaner:
             ]
 
             try:
-                self.anki.multi(actions)
-                updated_count += len(chunk)
+                # With version 6, each action's outcome is {"result", "error"};
+                # a failing action does not make the whole multi call raise
+                outcomes = self.anki.multi(actions) or []
+                for (card_id, _, _), outcome in zip(chunk, outcomes):
+                    if isinstance(outcome, dict) and outcome.get("error"):
+                        print(f"Failed to update card {card_id}: {outcome['error']}")
+                    else:
+                        updated_count += 1
             except Exception:
                 for card_id, note_id, fields in chunk:
                     try:

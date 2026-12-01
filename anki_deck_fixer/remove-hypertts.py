@@ -54,8 +54,11 @@ def remove_hypertts_tags(text: str) -> str:
     return new_text
 
 def clean_text(text: str) -> str:
-    # Remove <div> tags and &nbsp; and trim
-    return re.sub(r"<div>.*?</div> | &nbsp;", "", text).strip()
+    # Drop divs left empty by tag removal, turn &nbsp; into spaces, and trim.
+    # Never removes non-empty content.
+    text = re.sub(r"<div>\s*(<br\s*/?>)?\s*</div>", "", text)
+    text = text.replace("&nbsp;", " ")
+    return re.sub(r"  +", " ", text).strip()
 
 def chunked(iterable: List[int], n: int):
     for i in range(0, len(iterable), n):

@@ -31,10 +31,10 @@ import anthropic
 import difflib
 import re
 import argparse
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import threading
 import webbrowser
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlencode
 import traceback
 
 MODEL_NAME = "claude-sonnet-5-5"
@@ -69,6 +69,34 @@ def describe_llm_error(e: Exception) -> str:
     if isinstance(e, anthropic.APIConnectionError):
         return f"Could not connect to Claude API: {e}"
     return f"Claude API error: {type(e).__name__}: {e}"
+
+
+PROMPT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prompt.md")
+
+
+def with_reviewed_tag(tags: List[str]) -> List[str]:
+    """Return tags with 'reviewed' added once"""
+    tags = list(tags or [])
+    if "reviewed" not in tags:
+        tags.append("reviewed")
+    return tags
+
+
+def normalize_offline_update(update: Dict[str, Any]) -> Dict[str, Any]:
+    """Accept both {"note_id", "updated_fields"} and the AnkiConnect-style
+    {"note": {"id", "fields", "tags"}} shapes used in offline_updates"""
+    if "note" in update:
+        note = update["note"]
+        return {
+            "note_id": note.get("id"),
+            "updated_fields": dict(note.get("fields", {})),
+            "tags": note.get("tags", []),
+        }
+    return {
+        "note_id": update.get("note_id"),
+        "updated_fields": dict(update.get("updated_fields", {})),
+        "tags": update.get("tags", []),
+    }
 
 
 class AnkiConnector:
@@ -320,10 +348,28 @@ class WebServer(BaseHTTPRequestHandler):
     fixer = None
     offline_updates_data = None
 
+    def _is_trusted_request(self) -> bool:
+        """Only serve this page's own origin. The API edits Anki notes and spends
+        Claude credits, so cross-site requests (and DNS rebinding) are refused."""
+        port = self.server.server_address[1]
+        allowed_hosts = {f"localhost:{port}", f"127.0.0.1:{port}"}
+        if self.headers.get("Host", "") not in allowed_hosts:
+            return False
+        origin = self.headers.get("Origin")
+        if origin is not None and origin.split("://", 1)[-1] not in allowed_hosts:
+            return False
+        if self.command == "POST" and not self.headers.get("Content-Type", "").startswith("application/json"):
+            return False
+        return True
+
     def do_GET(self):
         """Handle GET requests"""
         parsed_url = urlparse(self.path)
         path = parsed_url.path
+
+        if not self._is_trusted_request():
+            self.send_error(403)
+            return
 
         try:
             if path == "/" or path == "/index.html":
@@ -348,6 +394,10 @@ class WebServer(BaseHTTPRequestHandler):
         """Handle POST requests"""
         parsed_url = urlparse(self.path)
         path = parsed_url.path
+
+        if not self._is_trusted_request():
+            self.send_error(403)
+            return
 
         try:
             content_length = int(self.headers.get("Content-Length", 0))
@@ -447,18 +497,22 @@ class WebServer(BaseHTTPRequestHandler):
 
             # Fetch original fields from Anki only for existing note IDs.
             # Placeholder IDs for new cards use the format "new_<word>".
+            updates = [normalize_offline_update(u) for u in self.offline_updates_data]
             note_ids = [
                 u["note_id"]
-                for u in self.offline_updates_data
+                for u in updates
                 if not (isinstance(u.get("note_id"), str) and u["note_id"].startswith("new_"))
             ]
             notes_info = self.fixer.anki.get_note_info(note_ids) if note_ids else []
             notes_by_id = {n["noteId"]: n for n in notes_info}
 
             processed_cards = []
-            for update in self.offline_updates_data:
+            for update in updates:
                 note_id = update["note_id"]
-                updated_fields = update["updated_fields"]
+                # The review UI edits Back with real newlines; apply converts them back to <br>
+                updated_fields = SwedishCardProcessor._normalize_back_field_line_breaks(
+                    update["updated_fields"]
+                )
                 note_info = notes_by_id.get(note_id, {})
                 original_fields = note_info.get("fields", {})
                 is_new_card = isinstance(note_id, str) and note_id.startswith("new_")
@@ -501,24 +555,16 @@ class WebServer(BaseHTTPRequestHandler):
             if not self.fixer:
                 raise Exception("Fixer not initialized")
 
-            # Update the fixer's backup setting for this request
-            original_backup_setting = self.fixer.should_create_backup
-            self.fixer.should_create_backup = create_backup
+            if word_list:
+                # Process all words in one go if word_list is provided
+                batch_size = max(1, len([w for w in word_list.split(",") if w.strip()]))
+                start_from = 0
+            results = self.fixer.process_cards_for_review(
+                deck_name, batch_size, start_from, word_list, flagged_only,
+                create_backup=create_backup,
+            )
 
-            try:
-                if word_list:
-                    batch_size = len(
-                        word_list
-                    )  # Process all words in one go if word_list is provided
-                    start_from = 0
-                results = self.fixer.process_cards_for_review(
-                    deck_name, batch_size, start_from, word_list, flagged_only
-                )
-
-                self.send_json_response(results)
-            finally:
-                # Restore original backup setting
-                self.fixer.should_create_backup = original_backup_setting
+            self.send_json_response(results)
 
         except LLMError as e:
             self.send_json_error(502, str(e))
@@ -600,9 +646,6 @@ class WebServer(BaseHTTPRequestHandler):
 
         self.send_response(status_code)
         self.send_header("Content-type", "application/json; charset=utf-8")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.send_header("Content-Length", str(len(response_bytes)))
         self.end_headers()
         self.wfile.write(response_bytes)
@@ -614,9 +657,6 @@ class WebServer(BaseHTTPRequestHandler):
 
             self.send_response(200)
             self.send_header("Content-type", "application/json; charset=utf-8")
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
             response_bytes = response_data.encode("utf-8")
             self.send_header("Content-Length", str(len(response_bytes)))
             self.end_headers()
@@ -639,12 +679,8 @@ class WebServer(BaseHTTPRequestHandler):
             self.wfile.write(error_response.encode("utf-8"))
 
     def do_OPTIONS(self):
-        """Handle CORS preflight requests"""
-        self.send_response(200)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.end_headers()
+        """Cross-origin access is not offered; preflights fail"""
+        self.send_error(405)
 
     def log_message(self, format, *args):
         """Override to reduce log noise"""
@@ -933,6 +969,8 @@ class WebServer(BaseHTTPRequestHandler):
         let selectedCards = new Set();
         let skippedCards = [];
         let currentDeckName = '';
+        let full_log = '';
+        const urlParams = new URLSearchParams(window.location.search);
         let tokenUsage = {
             request_input_tokens: 0,
             request_output_tokens: 0,
@@ -941,6 +979,13 @@ class WebServer(BaseHTTPRequestHandler):
         };
 
         document.addEventListener('DOMContentLoaded', function() {
+            // Prefill from the launcher (e.g. the Anki add-on passes --word_list)
+            if (urlParams.get('words')) {
+                document.getElementById('wordList').value = urlParams.get('words');
+            }
+            if (urlParams.get('flagged')) {
+                document.getElementById('flaggedOnly').checked = true;
+            }
             updateBatchSizeState();
             checkServerStatus();
             loadDecks();
@@ -1041,7 +1086,10 @@ class WebServer(BaseHTTPRequestHandler):
                     deckSelect.appendChild(option);
                 });
                 
-                if (data.decks.includes('Default')) {
+                const requestedDeck = urlParams.get('deck');
+                if (requestedDeck && data.decks.includes(requestedDeck)) {
+                    deckSelect.value = requestedDeck;
+                } else if (data.decks.includes('Default')) {
                     deckSelect.value = 'Default';
                 }
             } catch (error) {
@@ -1115,7 +1163,7 @@ class WebServer(BaseHTTPRequestHandler):
                 } else {
                     alert('Error processing cards: ' + error.message);
                 }
-                hideProcessing();
+                hideProcessingAndRestore();
             }
         }
 
@@ -1160,6 +1208,15 @@ class WebServer(BaseHTTPRequestHandler):
                 hideProcessing();
 
                 if ((result.failed_count || 0) > 0) {
+                    // Keep only the cards that failed so they can be fixed and re-applied
+                    const failedIds = new Set((result.failed_note_ids || []).map(String));
+                    cardData = selectedCardData.filter(card => failedIds.has(String(card.note_id)));
+                    selectedCards = new Set(cardData.map((_, index) => index));
+                    renderCards();
+                    updateStats();
+                    if (cardData.length > 0) {
+                        showResults();
+                    }
                     const errorDetails = (result.errors || []).join('\\n');
                     alert(
                         `Applied ${result.applied_count || 0} card(s), failed ${result.failed_count || 0}.` +
@@ -1175,7 +1232,7 @@ class WebServer(BaseHTTPRequestHandler):
             } catch (error) {
                 console.error('Error applying changes:', error);
                 alert('Error applying changes: ' + error.message);
-                hideProcessing();
+                hideProcessingAndRestore();
             }
         }
 
@@ -1191,6 +1248,14 @@ class WebServer(BaseHTTPRequestHandler):
         function hideProcessing() {
             document.getElementById('processing').style.display = 'none';
             document.getElementById('deckSelector').style.display = '';
+        }
+
+        // After a failed request, bring back any cards still awaiting review
+        function hideProcessingAndRestore() {
+            hideProcessing();
+            if (cardData.length > 0) {
+                showResults();
+            }
         }
 
         function showResults() {
@@ -1775,7 +1840,6 @@ class WebServer(BaseHTTPRequestHandler):
             const frontField = card.updated_fields?.Front || 
                               (card.original_fields?.Front && typeof card.original_fields.Front === 'object' ? 
                                card.original_fields.Front.value : card.original_fields?.Front) || '';
-            console.log(`Extracting Swedish word from card ${cardIndex + 1}:`, frontField);
             if (!frontField) return null;
             
             // Remove HTML tags
@@ -1973,12 +2037,14 @@ class WebServer(BaseHTTPRequestHandler):
         return html.replace("__MODEL_LABEL__", f"{MODEL_NAME} ({MODEL_EFFORT} effort)")
 
 
-def start_web_server(fixer, port: int = 8080, offline_updates_data=None):
+def start_web_server(fixer, port: int = 8080, offline_updates_data=None, prefill=None):
     """Start the web server"""
     WebServer.fixer = fixer
     WebServer.offline_updates_data = offline_updates_data
 
-    server = HTTPServer(("localhost", port), WebServer)
+    # Threaded so status checks and per-card regenerations aren't queued
+    # behind a long-running Claude request
+    server = ThreadingHTTPServer(("localhost", port), WebServer)
 
     print(f"🚀 Starting web server on http://localhost:{port}")
     print("🌐 Opening browser...")
@@ -1987,8 +2053,10 @@ def start_web_server(fixer, port: int = 8080, offline_updates_data=None):
     server_thread = threading.Thread(target=server.serve_forever, daemon=True)
     server_thread.start()
 
-    # Open browser
-    webbrowser.open(f"http://localhost:{port}")
+    # Open browser, prefilling the form from --deck / --word_list / --flagged_only
+    query = {k: v for k, v in (prefill or {}).items() if v}
+    url = f"http://localhost:{port}/" + (f"?{urlencode(query)}" if query else "")
+    webbrowser.open(url)
 
     return server
 
@@ -2091,6 +2159,7 @@ class SwedishCardProcessor:
         self.anki = anki_connector
         self.session_input_tokens = 0
         self.session_output_tokens = 0
+        self._usage_lock = threading.Lock()
 
     def _build_token_usage(self, request_input_tokens: int = 0, request_output_tokens: int = 0) -> Dict[str, int]:
         return {
@@ -2167,8 +2236,9 @@ class SwedishCardProcessor:
             usage = getattr(response, "usage", None)
             request_input_tokens = int(getattr(usage, "input_tokens", 0) or 0)
             request_output_tokens = int(getattr(usage, "output_tokens", 0) or 0)
-            self.session_input_tokens += request_input_tokens
-            self.session_output_tokens += request_output_tokens
+            with self._usage_lock:
+                self.session_input_tokens += request_input_tokens
+                self.session_output_tokens += request_output_tokens
 
             if getattr(response, "stop_reason", None) == "max_tokens":
                 print(
@@ -2209,10 +2279,9 @@ class SwedishCardProcessor:
         """Create the system and user prompts for Claude to process cards.
         Returns a tuple of (system_prompt, user_prompt)."""
 
-        if os.path.exists("prompt.md"):
-            system_prompt = open("prompt.md", "r", encoding="utf-8").read()
-        else:
-            system_prompt = open("anki_deck_fixer/prompt.md", "r", encoding="utf-8").read()
+        # Read on every call so prompt edits apply without restarting
+        with open(PROMPT_PATH, "r", encoding="utf-8") as f:
+            system_prompt = f.read()
 
         user_prompt = f"""Process the following cards and return only the results strictly in the JSON format specified in your instructions, with no further comments.
 Cards to process:
@@ -2367,9 +2436,11 @@ class AnkiDeckFixer:
         self.backup_created = False
         self.should_create_backup = should_create_backup
 
-    def create_backup(self, deck_name: str) -> Optional[str]:
-        """Create backup of the deck if enabled"""
-        if not self.should_create_backup:
+    def create_backup(self, deck_name: str, enabled: Optional[bool] = None) -> Optional[str]:
+        """Create backup of the deck if enabled (per call, else the default setting)"""
+        if enabled is None:
+            enabled = self.should_create_backup
+        if not enabled:
             return None
 
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -2490,8 +2561,7 @@ class AnkiDeckFixer:
                                 new_value = new_value.replace("\n", "<br>")
                                 updated_fields[field_name] = new_value
 
-                            prev_tags = self.anki.get_note_tags(note_id)
-                            tags = prev_tags + ["reviewed"]
+                            tags = with_reviewed_tag(self.anki.get_note_tags(note_id))
                             self.anki.update_note(note_id, updated_fields, tags)
                             changes_applied += 1
 
@@ -2518,6 +2588,7 @@ class AnkiDeckFixer:
         start_from: int = 0,
         word_list: Optional[str] = None,
         flagged_only: bool = False,
+        create_backup: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Process cards and return results for web interface review"""
 
@@ -2533,7 +2604,7 @@ class AnkiDeckFixer:
             )
 
         # Create backup if enabled
-        self.create_backup(deck_name)
+        self.create_backup(deck_name, enabled=create_backup)
 
         # Build target card list
         card_ids = []
@@ -2722,7 +2793,7 @@ class AnkiDeckFixer:
 
         selected_cards = changes_data.get("cards", [])
         deck_name = changes_data.get("deck_name")
-        results = {"applied_count": 0, "failed_count": 0, "errors": []}
+        results = {"applied_count": 0, "failed_count": 0, "errors": [], "failed_note_ids": []}
 
         for card in selected_cards:
             try:
@@ -2763,12 +2834,13 @@ class AnkiDeckFixer:
 
                         # TODO: Add forvo audio & change note type when needed
 
-                    tags = self.anki.get_note_tags(note_id) + ["reviewed"]
+                    tags = with_reviewed_tag(self.anki.get_note_tags(note_id))
                     self.anki.update_note(note_id, updated_fields, tags)
                     results["applied_count"] += 1
 
             except Exception as e:
                 results["failed_count"] += 1
+                results["failed_note_ids"].append(card.get("note_id"))
                 results["errors"].append(
                     f"Note {card.get('note_id', 'unknown')}: {str(e)}"
                 )
@@ -2843,7 +2915,14 @@ def main():
     if args.web:
         try:
             offline_data = offline_updates if args.parse_offline_updates else None
-            server = start_web_server(fixer, args.port, offline_updates_data=offline_data)
+            prefill = {
+                "deck": args.deck,
+                "words": args.word_list,
+                "flagged": "1" if args.flagged_only else "",
+            }
+            server = start_web_server(
+                fixer, args.port, offline_updates_data=offline_data, prefill=prefill
+            )
             print("Press Ctrl+C to stop the server")
 
             # Keep the server running
@@ -2927,9 +3006,9 @@ def main():
         card_ids = []
 
         if args.parse_offline_updates:
-            for update in offline_updates:
-                note_id = update.get("note_id")
-                updated_fields = update.get("updated_fields", {})
+            for update in map(normalize_offline_update, offline_updates):
+                note_id = update["note_id"]
+                updated_fields = update["updated_fields"]
 
                 if isinstance(note_id, str) and note_id.startswith("new_"):
                     fixer.anki.add_note(
