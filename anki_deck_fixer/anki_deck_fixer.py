@@ -37,6 +37,8 @@ import webbrowser
 from urllib.parse import urlparse, urlencode
 import traceback
 
+import wiktionary
+
 MODEL_NAME = "claude-sonnet-5-5"
 MODEL_EFFORT = "medium"
 # Headroom for a full batch of long definitions plus the model's thinking tokens
@@ -548,6 +550,7 @@ class WebServer(BaseHTTPRequestHandler):
             create_backup = data.get("create_backup", True)
             word_list = data.get("word_list")
             flagged_only = data.get("flagged_only")
+            use_wiktionary = bool(data.get("use_wiktionary", False))
 
             if not deck_name:
                 raise Exception("deck_name is required")
@@ -562,6 +565,7 @@ class WebServer(BaseHTTPRequestHandler):
             results = self.fixer.process_cards_for_review(
                 deck_name, batch_size, start_from, word_list, flagged_only,
                 create_backup=create_backup,
+                use_wiktionary=use_wiktionary,
             )
 
             self.send_json_response(results)
@@ -593,6 +597,7 @@ class WebServer(BaseHTTPRequestHandler):
 
             card = data.get("card")
             additional_info = data.get("additional_info", "")
+            use_wiktionary = bool(data.get("use_wiktionary", False))
 
             if not card:
                 raise Exception("card is required")
@@ -614,21 +619,19 @@ class WebServer(BaseHTTPRequestHandler):
                 }
             }
 
-            processed_cards, raw_response, token_usage = self.fixer.processor.process_card_batch(
-                [fake_card], additional_info=additional_info
+            processed_cards, raw_response, token_usage, prompt = self.fixer.processor.process_card_batch(
+                [fake_card], additional_info=additional_info, use_wiktionary=use_wiktionary
             )
 
+            result = {
+                "raw_response": raw_response,
+                "prompt": prompt,
+                "token_usage": token_usage,
+            }
             if processed_cards:
-                result = {
-                    "processed_card": processed_cards[0],
-                    "raw_response": raw_response,
-                    "token_usage": token_usage,
-                }
+                result["processed_card"] = processed_cards[0]
             else:
-                result = {
-                    "error": "No card returned from processing",
-                    "token_usage": token_usage,
-                }
+                result["error"] = "No card returned from processing"
 
             self.send_json_response(result)
 
@@ -775,6 +778,7 @@ class WebServer(BaseHTTPRequestHandler):
         .card-header { background: var(--surface-2); padding: 8px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; }
         .card-title { font-size: 1.2rem; font-weight: 600; color: var(--text); display: flex; align-items: center; gap: 15px; }
         .new-badge { padding: 2px 10px; border-radius: 20px; background: var(--accent-soft); color: var(--accent-strong); font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.5px; }
+        .debug-pre { background: var(--surface); border: 1px solid var(--border); border-radius: 4px; padding: 15px; font-family: 'Consolas', 'Monaco', monospace; font-size: 12px; line-height: 1.4; white-space: pre-wrap; word-wrap: break-word; max-height: 500px; overflow-y: auto; margin: 0; color: var(--text); }
         .checkbox-wrapper { display: flex; align-items: center; gap: 10px; }
         .custom-checkbox { width: 20px; height: 20px; border: 2px solid var(--border-strong); border-radius: 4px; cursor: pointer; transition: all 0.2s ease; display: flex; align-items: center; justify-content: center; }
         .custom-checkbox.checked { background: var(--accent); border-color: var(--accent); color: white; }
@@ -900,6 +904,7 @@ class WebServer(BaseHTTPRequestHandler):
                         </div>
                     </div>
                     <label class="check-label" style="align-self: center;"><input type="checkbox" id="flaggedOnly"> Flagged only</label>
+                    <label class="check-label" style="align-self: center;" title="Send the sv.wiktionary.org entry for each word along with the card"><input type="checkbox" id="useWiktionary" checked> Use Wiktionary</label>
                 </div>
                 <button class="btn btn-primary" onclick="processCards()" id="processBtn" style="width: 100%;">Fix Cards</button>
             </div>
@@ -943,11 +948,18 @@ class WebServer(BaseHTTPRequestHandler):
 
             <div class="debug-section" id="debugSection" style="display: none; margin-top: 30px;">
                 <div class="debug-header" onclick="toggleDebugOutput()" style="background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px 8px 0 0; padding: 15px; cursor: pointer; display: flex; justify-content: space-between; align-items: center;">
-                    <h3 style="margin: 0; color: var(--text);">🔍 Raw Model Output (Debug)</h3>
-                    <span id="debugToggle" style="color: var(--text-muted);">▼ Show</span>
+                    <h3 style="margin: 0; color: var(--text);">🔍 Prompt &amp; Response <span id="debugRequestLabel" style="font-weight: normal; font-size: 0.85em; color: var(--text-muted);"></span></h3>
+                    <span id="debugToggle" style="color: var(--text-muted);">▲ Hide</span>
                 </div>
-                <div class="debug-content" id="debugContent" style="display: none; border: 1px solid var(--border); border-top: none; border-radius: 0 0 8px 8px; padding: 20px; background: var(--surface-2);">
-                    <pre id="rawClaudeOutput" style="background: var(--surface); border: 1px solid var(--border); border-radius: 4px; padding: 15px; font-family: 'Consolas', 'Monaco', monospace; font-size: 12px; line-height: 1.4; white-space: pre-wrap; word-wrap: break-word; max-height: 400px; overflow-y: auto; margin: 0;"></pre>
+                <div class="debug-content" id="debugContent" style="border: 1px solid var(--border); border-top: none; border-radius: 0 0 8px 8px; padding: 20px; background: var(--surface-2);">
+                    <details style="margin-bottom: 15px;">
+                        <summary style="cursor: pointer; color: var(--text); font-weight: 600;">System prompt <span id="promptSystemSize" style="font-weight: normal; color: var(--text-muted);"></span></summary>
+                        <pre id="promptSystemOutput" class="debug-pre" style="margin-top: 8px;"></pre>
+                    </details>
+                    <h4 style="margin: 0 0 8px; color: var(--text);">User prompt <span id="promptUserSize" style="font-weight: normal; color: var(--text-muted);"></span></h4>
+                    <pre id="promptUserOutput" class="debug-pre" style="margin-bottom: 15px;"></pre>
+                    <h4 style="margin: 0 0 8px; color: var(--text);">Response <span id="responseSize" style="font-weight: normal; color: var(--text-muted);"></span></h4>
+                    <pre id="rawClaudeOutput" class="debug-pre"></pre>
                 </div>
             </div>
 
@@ -1113,7 +1125,8 @@ class WebServer(BaseHTTPRequestHandler):
             const createBackup = document.getElementById('createBackup').checked;
             const wordList = document.getElementById('wordList').value.trim();
             const flaggedOnly = document.getElementById('flaggedOnly').checked;
-            
+            const useWiktionary = document.getElementById('useWiktionary').checked;
+
             if (!deckName) {
                 alert('Please select a deck');
                 return;
@@ -1135,7 +1148,8 @@ class WebServer(BaseHTTPRequestHandler):
                         start_from: 0,
                         create_backup: createBackup,
                         word_list: wordList,
-                        flagged_only: flaggedOnly
+                        flagged_only: flaggedOnly,
+                        use_wiktionary: useWiktionary
                     }),
                     signal: controller.signal
                 });
@@ -1284,9 +1298,22 @@ class WebServer(BaseHTTPRequestHandler):
             renderSkippedCards();
             updateStats();
             
-            // Show debug section and populate raw output
+            showPromptAndResponse(data.prompt, full_log, `(batch of ${cardData.length + skippedCards.length} cards)`);
+        }
+
+        function showPromptAndResponse(prompt, responseText, label) {
+            const system = (prompt && prompt.system) || '';
+            const user = (prompt && prompt.user) || '';
+            const response = responseText || '';
+            const size = (text) => text ? `(${text.length.toLocaleString()} chars)` : '';
             document.getElementById('debugSection').style.display = 'block';
-            document.getElementById('rawClaudeOutput').textContent = full_log;
+            document.getElementById('debugRequestLabel').textContent = label || '';
+            document.getElementById('promptSystemOutput').textContent = system || '(not sent)';
+            document.getElementById('promptSystemSize').textContent = size(system);
+            document.getElementById('promptUserOutput').textContent = user || '(not sent)';
+            document.getElementById('promptUserSize').textContent = size(user);
+            document.getElementById('rawClaudeOutput').textContent = response || '(empty)';
+            document.getElementById('responseSize').textContent = size(response);
         }
 
         function updateTokenUsage(newUsage) {
@@ -2007,7 +2034,8 @@ class WebServer(BaseHTTPRequestHandler):
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
                         card: card,
-                        additional_info: additionalInfo
+                        additional_info: additionalInfo,
+                        use_wiktionary: document.getElementById('useWiktionary').checked
                     })
                 });
 
@@ -2016,6 +2044,11 @@ class WebServer(BaseHTTPRequestHandler):
                 }
 
                 const result = await response.json();
+
+                if (result.prompt) {
+                    const front = (card.updated_fields && card.updated_fields.Front) || '';
+                    showPromptAndResponse(result.prompt, result.raw_response, `(regenerate: ${front.replace(/<[^>]+>/g, '')})`);
+                }
 
                 if (result.error) {
                     throw new Error(result.error);
@@ -2210,8 +2243,42 @@ class SwedishCardProcessor:
             updated_fields["Back"] = re.sub(r"<br\s*/?>", "\n", back_field, flags=re.IGNORECASE)
         return updated_fields
 
-    def process_card_batch(self, cards: List[Dict], additional_info: str = "") -> tuple[List[Dict], str, Dict[str, int]]:
-        """Process a batch of cards using Claude"""
+    @staticmethod
+    def _build_wiktionary_reference(card_data: List[Dict]) -> str:
+        """Look up each card's Front on sv.wiktionary.org and format the digests.
+
+        Returns '' when nothing was found; a failed lookup never blocks processing.
+        """
+        fronts = {}
+        for card in card_data:
+            front = (card.get("fields") or {}).get("Front")
+            value = front.get("value") if isinstance(front, dict) else front
+            if card.get("note_id") is not None and isinstance(value, str) and value.strip():
+                fronts[str(card["note_id"])] = value
+
+        if not fronts:
+            return ""
+        try:
+            found = wiktionary.lookup_cards(fronts)
+        except Exception as e:
+            print(f"Wiktionary lookup failed, continuing without it: {e}")
+            return ""
+        print(f"Wiktionary: found entries for {len(found)}/{len(fronts)} cards")
+
+        sections = [
+            f"### note_id {note_id} (sv.wiktionary.org/wiki/{title})\n{text}"
+            for note_id, (title, text) in found.items()
+        ]
+        return "\n\n".join(sections)
+
+    def process_card_batch(
+        self, cards: List[Dict], additional_info: str = "", use_wiktionary: bool = False
+    ) -> tuple[List[Dict], str, Dict[str, int], Dict[str, str]]:
+        """Process a batch of cards using Claude.
+
+        Returns (processed cards, raw response/log, token usage, prompt) where
+        prompt is {"system": ..., "user": ...} exactly as sent (empty if not sent).
+        """
 
         # Prepare card data for Claude
         card_data = []
@@ -2229,10 +2296,15 @@ class SwedishCardProcessor:
 
         if len(cards) == 0:
             print("No cards to process")
-            return [], "(no cards were sent to the model)", self._build_token_usage()
+            return [], "(no cards were sent to the model)", self._build_token_usage(), {"system": "", "user": ""}
+
+        wiktionary_reference = (
+            self._build_wiktionary_reference(card_data) if use_wiktionary else ""
+        )
 
         # Create prompt for Claude
-        prompt = self._create_processing_prompt(card_data, additional_info)
+        prompt = self._create_processing_prompt(card_data, additional_info, wiktionary_reference)
+        sent_prompt = {"system": prompt[0], "user": prompt[1]}
         print(
             f"Prompt created, system: {len(prompt[0])} chars, user: {len(prompt[1])} chars for {len(cards)} cards"
         )
@@ -2281,6 +2353,7 @@ class SwedishCardProcessor:
                 processed_cards,
                 raw_claude_response,
                 self._build_token_usage(request_input_tokens, request_output_tokens),
+                sent_prompt,
             )
 
         except anthropic.APIError as e:
@@ -2293,9 +2366,11 @@ class SwedishCardProcessor:
             error_log = f"ERROR: {type(e).__name__}: {e}\n\n{traceback.format_exc()}"
             if raw_claude_response:
                 error_log += f"\nPartial model output:\n{raw_claude_response}"
-            return [], error_log, self._build_token_usage()
+            return [], error_log, self._build_token_usage(), sent_prompt
 
-    def _create_processing_prompt(self, card_data: List[Dict], additional_info: str = "") -> tuple:
+    def _create_processing_prompt(
+        self, card_data: List[Dict], additional_info: str = "", wiktionary_reference: str = ""
+    ) -> tuple:
         """Create the system and user prompts for Claude to process cards.
         Returns a tuple of (system_prompt, user_prompt)."""
 
@@ -2307,6 +2382,12 @@ class SwedishCardProcessor:
 Cards to process:
 {json.dumps(card_data, indent=2, ensure_ascii=False)}
 """
+        if wiktionary_reference:
+            user_prompt += (
+                "\nReference entries from sv.wiktionary.org, keyed by note_id "
+                "(cards without an entry were not found):\n\n"
+                f"{wiktionary_reference}\n"
+            )
         if additional_info:
             user_prompt += f"\nAdditional instructions from the user:\n{additional_info}\n"
 
@@ -2513,7 +2594,7 @@ class AnkiDeckFixer:
                     enriched_cards.append(card)
 
                 # Process with Claude
-                processed_cards, full_log, _token_usage = self.processor.process_card_batch(
+                processed_cards, full_log, _token_usage, _prompt = self.processor.process_card_batch(
                     enriched_cards
                 )
 
@@ -2609,6 +2690,7 @@ class AnkiDeckFixer:
         word_list: Optional[str] = None,
         flagged_only: bool = False,
         create_backup: Optional[bool] = None,
+        use_wiktionary: bool = False,
     ) -> Dict[str, Any]:
         """Process cards and return results for web interface review"""
 
@@ -2764,7 +2846,9 @@ class AnkiDeckFixer:
 
         # Process with Claude
         print("Processing with Claude API...")
-        processed_cards, full_log, token_usage = self.processor.process_card_batch(enriched_cards)
+        processed_cards, full_log, token_usage, prompt = self.processor.process_card_batch(
+            enriched_cards, use_wiktionary=use_wiktionary
+        )
         print(f"Claude processing complete, got {len(processed_cards)} processed cards")
 
         # Re-attach is_new_card flag for placeholder cards that Claude processed
@@ -2804,6 +2888,7 @@ class AnkiDeckFixer:
             "processed_count": len(processed_cards),
             "processed_cards": sanitized_cards,
             "full_log": full_log,
+            "prompt": prompt,
             "skipped_cards": skipped_cards,
             "token_usage": token_usage,
         }

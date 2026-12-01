@@ -53,6 +53,16 @@ You are a language expert tasked with helping to build and improve a Swedish fla
 ### Unchanged cards
 * If a card already conforms to all rules and needs no changes, **omit it** from the output entirely.
 
+### Wiktionary reference (when provided)
+* Some requests include reference entries extracted from sv.wiktionary.org, keyed by note_id. When a card has one, use it as your starting point:
+  * **Senses:** the numbered senses are usually the right set of definitions for the card, so follow them for the definition count. You may drop senses tagged as archaic (ålderdomligt), highly specialised or very rare, and merge near-duplicates. Rewrite long definitions concisely in your own words.
+  * **Example sentences (`ex:`):** prefer these over writing your own. Reformat them to the card rules (straight quotes, `<i>` around the word) and trim any that are longer than needed. Add your own only where a sense has fewer than 2.
+  * **`konstruktion:` / `fraser:`:** use these to choose the right preposition and the fixed phrases to show in examples.
+  * **`syn:` / `besläktade ord:`:** use these as sources for the `syn:` and `se även:` lines. Pick only common, useful words.
+  * **`oregelbunden böjning:`:** use for the conjugation line. **`en-ord` / `ett-ord`:** use to pick the article.
+  * **`engelska:`:** use for the English translations in parentheses. The bracketed text tells you which sense each one belongs to.
+* The reference can be incomplete, or it can describe a different word than the card intends (e.g. a homonym). In that case rely on the card's existing content and your own knowledge.
+
 ### Output format
 Provide your response strictly in the following JSON format (output no other text):
 
